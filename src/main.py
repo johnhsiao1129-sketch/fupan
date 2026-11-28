@@ -3097,6 +3097,25 @@ async def get_rotation_records_by_date(date: str):
         logger.error(f"按日期获取题材记录失败: {e}", exc_info=True)
         return {"error": str(e), "date": date, "records": []}
 
+@app.get("/api/rotation-records-by-topic")
+async def get_rotation_records_by_topic(topic: str):
+    """查询某题材的全部历史记录（只含该题材动过的日期，日期可不连续）"""
+    try:
+        topic_name = (topic or '').strip()
+        if not topic_name:
+            return {"error": "Topic name is required", "topic": topic, "records": []}
+
+        records = db.get_records_by_topic(topic_name)
+
+        return {
+            "topic": topic_name,
+            "records": records,
+            "count": len(records)
+        }
+    except Exception as e:
+        logger.error(f"按题材获取历史记录失败: {e}", exc_info=True)
+        return {"error": str(e), "topic": topic, "records": []}
+
 @app.get("/api/next-trading-day")
 async def get_next_trading_day(date: str):
     """获取指定日期之后的下一个交易日"""

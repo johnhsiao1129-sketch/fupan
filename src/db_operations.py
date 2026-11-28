@@ -614,6 +614,39 @@ class RotationAnalysisDB:
             logger.error(f"根据日期查询记录失败: {e}")
             return []
     
+    def get_records_by_topic(self, topic_name: str) -> List[Dict]:
+        """查询某题材的全部历史记录（只含该题材动过的日期，按日期倒序）"""
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+
+            cursor.execute('''
+                SELECT
+                    ra.date,
+                    ra.content,
+                    ra.stage,
+                    ra.timestamp
+                FROM rotation_actives ra
+                JOIN topics t ON ra.topic_id = t.topic_id
+                WHERE t.topic_name = ?
+                ORDER BY ra.date DESC
+            ''', (topic_name,))
+
+            records = []
+            for row in cursor.fetchall():
+                records.append({
+                    'date': row[0],
+                    'content': row[1],
+                    'stage': row[2],
+                    'timestamp': row[3]
+                })
+
+            conn.close()
+            return records
+        except Exception as e:
+            logger.error(f"根据题材查询历史记录失败: {e}")
+            return []
+
     def get_records_by_date_range(self, start_date: str, end_date: str) -> List[Dict]:
         """根据日期范围查询记录"""
         try:
