@@ -199,9 +199,9 @@ class MarketMoodCalculator:
             # 获取新高数据（从 popularity_stocks 表）
             cursor.execute('''
                 SELECT 
-                    (SELECT COUNT(*) FROM popularity_stocks WHERE source_id = 9 AND trade_date = ?) as all_time_high,
-                    (SELECT COUNT(*) FROM popularity_stocks WHERE source_id = 8 AND trade_date = ?) as one_year_high,
-                    (SELECT COUNT(*) FROM popularity_stocks WHERE source_id = 7 AND trade_date = ?) as six_month_high
+                    (SELECT COUNT(*) FROM popularity_stocks WHERE source_id = 3 AND trade_date = ?) as all_time_high,
+                    (SELECT COUNT(*) FROM popularity_stocks WHERE source_id = 2 AND trade_date = ?) as one_year_high,
+                    (SELECT COUNT(*) FROM popularity_stocks WHERE source_id = 1 AND trade_date = ?) as six_month_high
             ''', (trade_date, trade_date, trade_date))
             
             highs_row = cursor.fetchone()
@@ -364,9 +364,9 @@ class MarketMoodCalculator:
             cursor.execute('''
                 SELECT trade_date, COUNT(*) as count
                 FROM popularity_stocks
-                WHERE source_id = 9 AND trade_date < ?
+                WHERE source_id = 3 AND trade_date < ?
                 GROUP BY trade_date
-                ORDER BY trade_date DESC LIMIT 10
+                ORDER BY trade_date DESC LIMIT 20
             ''', (trade_date,))
             all_time_counts = [row[1] for row in cursor.fetchall()]
             if all_time_counts:
@@ -382,9 +382,9 @@ class MarketMoodCalculator:
             cursor.execute('''
                 SELECT trade_date, COUNT(*) as count
                 FROM popularity_stocks
-                WHERE source_id = 8 AND trade_date < ?
+                WHERE source_id = 2 AND trade_date < ?
                 GROUP BY trade_date
-                ORDER BY trade_date DESC LIMIT 10
+                ORDER BY trade_date DESC LIMIT 20
             ''', (trade_date,))
             one_year_counts = [row[1] for row in cursor.fetchall()]
             if one_year_counts:
@@ -400,9 +400,9 @@ class MarketMoodCalculator:
             cursor.execute('''
                 SELECT trade_date, COUNT(*) as count
                 FROM popularity_stocks
-                WHERE source_id = 7 AND trade_date < ?
+                WHERE source_id = 1 AND trade_date < ?
                 GROUP BY trade_date
-                ORDER BY trade_date DESC LIMIT 10
+                ORDER BY trade_date DESC LIMIT 20
             ''', (trade_date,))
             six_month_counts = [row[1] for row in cursor.fetchall()]
             if six_month_counts:
@@ -481,6 +481,35 @@ class MarketMoodCalculator:
             logger.error(f"获取配置失败: {e}", exc_info=True)
             return []
     
+    def _graduated_ratio_score(self, ratio: float) -> float:
+        """按倍数计算分段梯度分（返回 -1 ~ 1）
+
+        倍数与得分锚点：
+            <= 0.5x  -> -1.00（极差）
+            0.75x    -> -0.30
+            1.00x    ->  0.40（中位）
+            1.50x    ->  0.70
+            2.00x    ->  0.90
+            >= 3.00x ->  1.00（极好）
+        """
+        anchors = [
+            (0.5, -1.0),
+            (0.75, -0.3),
+            (1.0, 0.4),
+            (1.5, 0.7),
+            (2.0, 0.9),
+            (3.0, 1.0),
+        ]
+        if ratio <= anchors[0][0]:
+            return anchors[0][1]
+        for (x0, y0), (x1, y1) in zip(anchors, anchors[1:]):
+            if ratio <= x1:
+                if x1 == x0:
+                    return y1
+                t = (ratio - x0) / (x1 - x0)
+                return y0 + t * (y1 - y0)
+        return anchors[-1][1]
+
     def _calculate_basic_indicator(
         self, 
         indicator_code: str, 
@@ -512,15 +541,14 @@ class MarketMoodCalculator:
         # normalized = (value - median) / (median * 0.5)
         # 最终结果限制在 [-1, 1] 范围内
         
-        # 首板 vs 中位数
+        # 首板 vs 中位数（分段梯度分：不再用 ±1 封顶，好行情能拉开差距）
         if indicator_code == 'first_limit_vs_median':
             median = medians.get('first_limit', 30)
             value = data.get('first_limit', 0)
             
             if median > 0:
-                normalized = (value - median) / (median * 0.5)
-                # 限制在 [-1, 1]
-                normalized = max(-1, min(1, normalized))
+                ratio = value / median
+                normalized = self._graduated_ratio_score(ratio)
             else:
                 normalized = 0
             
@@ -532,14 +560,14 @@ class MarketMoodCalculator:
                 'ratio': value / median if median > 0 else 0
             }
         
-        # 连板 vs 中位数
+        # 连板 vs 中位数（分段梯度分）
         elif indicator_code == 'continuous_vs_median':
             median = medians.get('continuous_limit', 15)
             value = data.get('continuous_limit', 0)
             
             if median > 0:
-                normalized = (value - median) / (median * 0.5)
-                normalized = max(-1, min(1, normalized))
+                ratio = value / median
+                normalized = self._graduated_ratio_score(ratio)
             else:
                 normalized = 0
             
@@ -572,9 +600,26 @@ class MarketMoodCalculator:
                 'diff': value - median
             }
         
-        # 一年新高和半年新高：不参与计算（数据有重复）
+        # 一年新高和半年新高
         elif indicator_code in ['one_year_high', 'six_month_high']:
-            return 0, None, {'reason': '此指标已禁用，数据重复，只使用历史新高指标'}
+            median = medians.get(indicator_code, 0)
+            value = data.get(indicator_code, 0)
+
+            if median is None or median == 0:
+                return 0, None, {'reason': '没有新高数据，不参与计算'}
+
+            if median > 0:
+                normalized = (value - median) / (median * 0.5)
+                normalized = max(-1, min(1, normalized))
+            else:
+                normalized = 0
+
+            score = normalized * weight
+            detail = {
+                'value': value,
+                'median': median,
+                'diff': value - median
+            }
         
         # 炸板率（负面指标）
         elif indicator_code == 'explode_rate':
@@ -584,9 +629,9 @@ class MarketMoodCalculator:
             value = data.get('explode_rate', 0)
 
             if median_value > 0:
-                # 归一化：(中位数 - 炸板率) / (中位数 * 0.5)
-                # 炸板率高于中位数为负归一化
-                normalized = (median_value - value) / (median_value * 0.5)
+                # 归一化：(炸板率 - 中位数) / (中位数 * 0.5)
+                # 炸板率高于中位数为正归一化，再乘负权重 = 负分
+                normalized = (value - median_value) / (median_value * 0.5)
                 # 限制在 [-1, 1]
                 normalized = max(-1, min(1, normalized))
             else:
@@ -830,22 +875,22 @@ class MarketMoodCalculator:
 
         # 5板及以上
         elif indicator_code == 'height_5plus':
-            count = tiers.get(5, 0)
-            # 每只5板积2分
+            count = sum(v for k, v in tiers.items() if k >= 5)
+            # 每只5板及以上积2分
             score = count * 2
             detail = {'count': count, 'score_per_stock': 2}
         
         # 6板及以上
         elif indicator_code == 'height_6plus':
-            count = tiers.get(6, 0)
-            # 每只是6板积2.5分
+            count = sum(v for k, v in tiers.items() if k >= 6)
+            # 每只6板及以上积2.5分
             score = count * 2.5
             detail = {'count': count, 'score_per_stock': 2.5}
         
         # 7板及以上
         elif indicator_code == 'height_7plus':
-            count = tiers.get(7, 0)
-            # 每只是7板积3分
+            count = sum(v for k, v in tiers.items() if k >= 7)
+            # 每只7板及以上积3分
             score = count * 3
             detail = {'count': count, 'score_per_stock': 3}
         
@@ -1130,8 +1175,8 @@ class MarketMoodCalculator:
             normalized = raw_score / max_possible if max_possible > 0 else 0
             normalized = max(-1, min(1, normalized))
 
-            # 正权重 * 负归一化值 = 负分
-            score = normalized * weight
+            # 负归一化值 * 权重绝对值 = 负分（配置里权重是 -12，必须取绝对值，否则负负得正）
+            score = normalized * abs(weight)
 
             detail = {
                 'count_2day': data.get('continuous_down_2day', 0),

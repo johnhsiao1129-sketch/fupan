@@ -938,22 +938,23 @@ class DataAcquisitionService:
 
                     down_dates = [row[0] for row in cursor.fetchall()]
 
-                    # 计算连续跌停天数（从今天向前统计连续的日期）
+                    # 计算连续跌停天数（按交易日连续，跨周末/节假日不算中断）
                     continuous_days = 1
                     if len(down_dates) > 1:
-                        # 检查是否连续
-                        from datetime import datetime, timedelta
-                        current_date = datetime.strptime(trade_date, '%Y-%m-%d')
-                        
-                        for i in range(1, len(down_dates)):
-                            prev_date = datetime.strptime(down_dates[i], '%Y-%m-%d')
-                            expected_date = current_date - timedelta(days=i)
-                            
-                            # 如果日期连续，继续计数
-                            if prev_date == expected_date:
+                        cur = self._get_connection()
+                        cur_rows = cur.execute(
+                            'SELECT date FROM trading_days ORDER BY date').fetchall()
+                        cur.close()
+                        trading_days = [r[0] for r in cur_rows]
+                        day_index = {d: i for i, d in enumerate(trading_days)}
+
+                        cur_i = day_index.get(trade_date)
+                        if cur_i is not None:
+                            for d in down_dates[1:]:
+                                di = day_index.get(d)
+                                if di is None or di != cur_i - continuous_days + 1:
+                                    break
                                 continuous_days += 1
-                            else:
-                                break
                     
                     # 如果只有1天或不到2天，不保存到历史表
                     if continuous_days < 2:
@@ -972,6 +973,9 @@ class DataAcquisitionService:
                 except Exception as e:
                     logger.warning(f"保存连续跌停历史失败: code={code if 'code' in locals() else 'unknown'}, error={e}")
                     continue
+
+            # 必须在 close 前提交，否则连续跌停历史数据会被回滚（表一直是空的）
+            conn.commit()
 
             logger.info(f"连续跌停历史保存完成: {saved_count} 条")
             return saved_count
