@@ -85,6 +85,30 @@ class TrendStockAnalyzer:
         'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15',
     ]
 
+    # ================= 趋势筛选门槛参数（v4.0） =================
+    # K线根数下限：量能中枢抬升需要 20+60 根，60日涨幅需要 61 根
+    MIN_BARS = 85
+
+    # H1 堆量准入：量能台阶已建立（三者需同时满足，缺一不可）
+    GATE_LIFT_MIN = 1.1      # 量能中枢必须真的抬升过（近20日均量 ÷ 前60日均量）
+    GATE_SURGE_DAYS = 3      # 近20日内「当日量≥前20日均量×2」的天数
+    GATE_VOLUME_LIFT = 1.5   # 量能中枢抬升倍数（近20日均量 ÷ 前60日均量）
+
+    # H2 加速末期：长趋势上行 + 累计涨幅已多 + 突然大跨步 + 换手相对自身暴增
+    GATE_GAIN60 = 100.0      # 60日累计涨幅(%)
+    GATE_GAIN5 = 15.0        # 5日涨幅(%)
+    GATE_TURNOVER_LIFT = 2.0 # 换手放大倍数（近5日均换手 ÷ 前60日均换手）
+
+    # H3 连板投机：连板但量能中枢没抬起来（无堆量的纯炒作）
+    GATE_MAX_STREAK = 3      # 近20日最大连续涨停数
+    GATE_LIFT_WEAK = 2.0     # 量能中枢抬升不足此倍数则判定为投机
+
+    # H4 高位回撤：近10日最大回撤
+    GATE_DRAWDOWN10 = -12.0  # (%)
+
+    # 趋势票入选分数线
+    SCORE_THRESHOLD = 50
+
     def __init__(self):
         self.db_path = DB_PATH
         self._last_request_time = None
@@ -142,7 +166,7 @@ class TrendStockAnalyzer:
         else:
             return '1'
     
-    def fetch_stock_kline(self, stock_code: str, days: int = 90) -> Optional[pd.DataFrame]:
+    def fetch_stock_kline(self, stock_code: str, days: int = 90, use_cache: bool = False) -> Optional[pd.DataFrame]:
         """
         获取单只股票的历史K线数据
 
@@ -150,10 +174,109 @@ class TrendStockAnalyzer:
 
         参数：
         - stock_code: 股票代码（如'600519'）
-        - days: 获取天数（默认90天）
+        - days: 获取天数（默认90天，日历天）
+        - use_cache: 是否启用 stock_daily_data 缓存增量拉取。
+            启用后只向接口请求「上次缓存日期往前15天 ~ 今天」这一小段，
+            历史部分从本地缓存取；数据量约为原来的 1/6。
+            若合并后K线不足 MIN_BARS 根，自动回退为一次全量拉取。
 
         返回：
         - DataFrame: 包含OHLCV数据的DataFrame，失败返回None
+        """
+        cached = self._load_cached_kline(stock_code) if use_cache else None
+
+        # 决定请求区间：有缓存 → 从缓存最后一天往前15天开始（留重叠段用于复权一致性校验）
+        if cached is not None and len(cached) > 0:
+            try:
+                last_date = datetime.strptime(str(cached['date'].iloc[-1]), '%Y-%m-%d')
+                start_date = (last_date - timedelta(days=15)).strftime('%Y%m%d')
+            except (ValueError, TypeError):
+                start_date = (datetime.now() - timedelta(days=days)).strftime('%Y%m%d')
+        else:
+            start_date = (datetime.now() - timedelta(days=days)).strftime('%Y%m%d')
+
+        df = self._fetch_kline_range(stock_code, start_date)
+
+        if cached is None or len(cached) == 0:
+            return df
+
+        merged = self._merge_kline_cache(cached, df)
+
+        # 历史长度不足指标计算要求 → 做一次全量拉取补齐
+        if merged is None or len(merged) < self.MIN_BARS:
+            logger.info(f"股票 {stock_code} K线仅 {0 if merged is None else len(merged)} 根，改为全量拉取")
+            full = self._fetch_kline_range(stock_code, (datetime.now() - timedelta(days=300)).strftime('%Y%m%d'))
+            if full is not None and len(full) > (0 if merged is None else len(merged)):
+                merged = self._merge_kline_cache(cached, full)
+
+        return merged
+
+    def _load_cached_kline(self, stock_code: str) -> Optional[pd.DataFrame]:
+        """
+        从 stock_daily_data 读取本地缓存的日K线（仅原始行情字段）
+
+        返回 None 表示无缓存或读取失败
+        """
+        try:
+            conn = self._get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute('SELECT stock_id FROM stocks WHERE stock_code = ?', (stock_code,))
+            row = cursor.fetchone()
+            if not row:
+                conn.close()
+                return None
+            stock_id = row[0]
+            cursor.execute('''
+                SELECT trade_date, open, high, low, close, volume, amount, change_pct, turnover
+                FROM stock_daily_data
+                WHERE stock_id = ?
+                ORDER BY trade_date
+            ''', (stock_id,))
+            rows = cursor.fetchall()
+            conn.close()
+
+            if not rows:
+                return None
+
+            df = pd.DataFrame(rows, columns=['date', 'open', 'high', 'low', 'close',
+                                              'volume', 'amount', 'change_pct', 'turnover'])
+            df['date'] = df['date'].astype(str)
+            for col in ('open', 'high', 'low', 'close', 'volume', 'amount', 'change_pct', 'turnover'):
+                df[col] = pd.to_numeric(df[col], errors='coerce')
+            df = df.dropna(subset=['close'])
+            return df if len(df) > 0 else None
+        except Exception as e:
+            logger.warning(f"读取股票 {stock_code} K线缓存失败: {str(e)[:100]}")
+            return None
+
+    def _merge_kline_cache(self, cached: pd.DataFrame, fetched: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+        """
+        合并本地缓存与新拉取的数据（同日期以新数据为准）
+
+        前复权价在除权除息后会整体调整，若重叠区间内同一日期收盘价差异超过3%，
+        说明发生了复权调整，此时丢弃旧缓存（只用新数据），避免均线/涨幅被拼接错。
+        """
+        if fetched is None or len(fetched) == 0:
+            return cached
+        if cached is None or len(cached) == 0:
+            return fetched
+
+        overlap = fetched[['date', 'close']].merge(cached[['date', 'close']],
+                                                   on='date', suffixes=('_new', '_old'))
+        if len(overlap) > 0:
+            base = overlap['close_old'].abs().replace(0, pd.NA)
+            ratio = (overlap['close_new'] - overlap['close_old']).abs() / base
+            if (ratio > 0.03).any():
+                logger.info(f"检测到复权价格跳变，放弃旧缓存（{len(cached)}根 → {len(fetched)}根）")
+                return fetched
+
+        merged = pd.concat([cached, fetched], ignore_index=True)
+        merged = merged.drop_duplicates(subset=['date'], keep='last').sort_values('date').reset_index(drop=True)
+        return merged
+
+    def _fetch_kline_range(self, stock_code: str, start_date: str) -> Optional[pd.DataFrame]:
+        """
+        向东方财富接口请求 [start_date, 今天] 区间的日K线并解析
         """
         klines = None
         max_retries = 3
@@ -171,7 +294,6 @@ class TrendStockAnalyzer:
 
                 # 计算日期范围
                 end_date = datetime.now().strftime('%Y%m%d')
-                start_date = (datetime.now() - timedelta(days=days)).strftime('%Y%m%d')
 
                 # 准备API参数
                 market_id = self._get_market_id(stock_code)
@@ -250,78 +372,201 @@ class TrendStockAnalyzer:
             logger.error(f"解析股票 {stock_code} K线数据失败: {e}", exc_info=True)
             return None
     
-    def _calculate_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
+    @staticmethod
+    def _limit_up_threshold(stock_code: str) -> float:
+        """返回该股票所属板块的涨停幅度阈值(%)"""
+        if not stock_code:
+            return 10.0
+        code = str(stock_code)
+        if code.startswith(('300', '301', '688', '689')):
+            return 20.0
+        if code.startswith(('8', '4')):
+            return 30.0
+        return 10.0
+
+    @staticmethod
+    def _rolling_max_drawdown(close: pd.Series, window: int) -> pd.Series:
+        """滚动窗口内的真实最大回撤(%)（从窗口内最高点算到之后的最低点）"""
+        def _dd(arr):
+            peak = np.maximum.accumulate(arr)
+            return float(np.nanmin((arr - peak) / peak) * 100)
+
+        return close.rolling(window, min_periods=1).apply(_dd, raw=True)
+
+    @staticmethod
+    def _num(value, default=None):
+        """安全取数值：None / NaN 返回 default"""
+        if value is None:
+            return default
+        try:
+            if pd.isna(value):
+                return default
+        except (TypeError, ValueError):
+            pass
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _calculate_indicators(self, df: pd.DataFrame, stock_code: str = None) -> pd.DataFrame:
         """
-        计算技术指标（升级版v2.0）
-        
-        新增：
-        - MA20斜率（判断趋势强度）
-        - 智能计算60日涨幅（如果数据不足90天，按实际天数推算）
+        计算技术指标（v4.0）
+
+        口径说明：
+        - MA60：不足60根K线时不计算（不再用MA20冒充），相关子项不给分
+        - change_pct_60d：严格取60个交易日前，不足则为NaN
+        - surge：当日量 ÷ 前20日均量（严格取在前）→ 量能台阶
+        - surge_cnt20：近20日内 surge>=2 的天数（堆量判据）
+        - volume_lift20：近20日均量 ÷ 前60日均量（量能中枢抬升倍数）
+        - turnover_lift：近5日均换手 ÷ 前60日均换手（换手相对自身历史的放大倍数）
+        - drawdown_20d / drawdown_10d：窗口内真实最大回撤（旧实现恒为0，等于失效）
+        - max_streak20：近20日最大连续涨停数（按板块涨停阈值）
+        - efficiency20：20日走势效率（净涨幅 ÷ 路径长度）
+        - hold_ma20_10d：近10日站上MA20的占比
         """
+        if df is None or len(df) == 0:
+            return df
+
         df = df.copy()
-        
-        # 计算均线
-        df['ma5'] = df['close'].rolling(window=5).mean()
-        df['ma10'] = df['close'].rolling(window=10).mean()
-        df['ma20'] = df['close'].rolling(window=20).mean()
-        
-        # 计算MA60（如果数据足够）
-        if len(df) >= 60:
-            df['ma60'] = df['close'].rolling(window=60).mean()
-        else:
-            df['ma60'] = df['ma20']  # 数据不足时使用MA20替代
-        
-        # 计算量比（当日成交量 / 5日均量）
-        df['vol_ma5'] = df['volume'].rolling(window=5).mean()
-        df['volume_ratio'] = df['volume'] / df['vol_ma5']
-        
-        # 计算近N日涨幅（优先用60日，不足60天就用可用天数）
-        available_days = len(df)
-        if available_days >= 20:
-            shift_days = min(available_days - 1, 60)  # 减去1，避免shift导致NaN
-            df['change_pct_60d'] = (df['close'] - df['close'].shift(shift_days)) / df['close'].shift(shift_days) * 100
-        else:
-            df['change_pct_60d'] = 0  # 数据太少，无法计算
-        
-        # 计算MA20斜率（最新3日，判断趋势强度）
-        if len(df) >= 3:
-            recent_ma20 = df['ma20'].tail(3).dropna()
-            if len(recent_ma20) >= 3:
-                # 简单斜率：(最新 - 3日前) / 3日前
-                ma20_slope = (recent_ma20.iloc[-1] - recent_ma20.iloc[0]) / recent_ma20.iloc[0] * 100
-                df['ma20_slope'] = ma20_slope
-            else:
-                df['ma20_slope'] = 0
-        else:
-            df['ma20_slope'] = 0
-        
-        # 计算20日回撤
-        df['rolling_max'] = df['close'].rolling(window=20).max()
-        df['drawdown_20d'] = (df['close'] - df['rolling_max']) / df['rolling_max'] * 100
-        
+        df = df.sort_values('date').reset_index(drop=True)
+
+        close = df['close'].astype(float)
+        volume = df['volume'].astype(float)
+        turnover = (df['turnover'].fillna(0.0).astype(float) if 'turnover' in df.columns
+                    else pd.Series(0.0, index=df.index))
+        change_pct = (df['change_pct'].fillna(0.0).astype(float) if 'change_pct' in df.columns
+                      else pd.Series(0.0, index=df.index))
+
+        # 均线
+        df['ma5'] = close.rolling(window=5).mean()
+        df['ma10'] = close.rolling(window=10).mean()
+        df['ma20'] = close.rolling(window=20).mean()
+        df['ma60'] = close.rolling(window=60).mean()   # 不足60根自然为NaN，不再用MA20冒充
+
+        # 量比（当日成交量 / 5日均量）
+        df['vol_ma5'] = volume.rolling(window=5).mean()
+        df['volume_ratio'] = volume / df['vol_ma5']
+
+        # 涨幅
+        df['change_pct_60d'] = close.pct_change(60) * 100
+        df['change_pct_5d'] = close.pct_change(5) * 100
+
+        # 堆量①：量能台阶（当日量相对前20日常态的放大倍数）
+        vol_ma20_prev = volume.rolling(window=20).mean().shift(1)
+        df['surge'] = volume / vol_ma20_prev.replace(0, np.nan)
+        df['surge_cnt20'] = (df['surge'] >= 2.0).fillna(False).astype(float).rolling(window=20, min_periods=1).sum()
+
+        # 堆量②：量能中枢抬升倍数（近20日均量 ÷ 前60日均量）
+        vol_ma60_prev = volume.rolling(window=60).mean().shift(20)
+        df['volume_lift20'] = volume.rolling(window=20).mean() / vol_ma60_prev.replace(0, np.nan)
+
+        # 换手放大倍数（近5日均换手 ÷ 前60日均换手）
+        to_ma60_prev = turnover.rolling(window=60).mean().shift(20)
+        df['turnover_lift'] = turnover.rolling(window=5).mean() / to_ma60_prev.replace(0, np.nan)
+
+        # MA20斜率（逐行：3个交易日前的MA20 → 当前MA20）
+        df['ma20_slope'] = (df['ma20'] - df['ma20'].shift(3)) / df['ma20'].shift(3).replace(0, np.nan) * 100
+
+        # 回撤（窗口内真实最大回撤）
+        df['drawdown_20d'] = self._rolling_max_drawdown(close, 20)
+        df['drawdown_10d'] = self._rolling_max_drawdown(close, 10)
+
+        # 近20日最大连续涨停数
+        threshold = self._limit_up_threshold(stock_code) - 0.3
+        streak = 0
+        streaks = []
+        for flag in (change_pct >= threshold).values:
+            streak = streak + 1 if flag else 0
+            streaks.append(streak)
+        df['max_streak20'] = pd.Series(streaks).rolling(window=20, min_periods=1).max().values
+
+        # 20日走势效率（净涨幅 ÷ 路径长度）
+        net = close - close.shift(20)
+        path = close.diff().abs().rolling(window=20).sum()
+        df['efficiency20'] = net / path.replace(0, np.nan)
+
+        # 近10日站上MA20占比
+        df['hold_ma20_10d'] = (close >= df['ma20']).astype(float).rolling(window=10, min_periods=1).mean()
+
+        # 距60日高点的距离(%)
+        df['to_high60'] = (close / close.rolling(window=60).max() - 1) * 100
+
+        # 量能多头排列（5日均量 > 10日均量 > 20日均量）
+        df['vol_ma10'] = volume.rolling(window=10).mean()
+        df['vol_ma20'] = volume.rolling(window=20).mean()
+        df['vol_bull'] = (df['vol_ma5'] > df['vol_ma10']) & (df['vol_ma10'] > df['vol_ma20'])
+
         return df
     
-    def _calculate_trend_score(self, df: pd.DataFrame, stock_id: int = None) -> Dict:
+    def _check_trend_gates(self, df: pd.DataFrame) -> Tuple[bool, List[str]]:
         """
-        计算趋势票评分（升级版v3.0 - 100分制）
+        硬门槛检查：4条全部通过才算趋势票
 
-        基于专家建议优化：
-        - 均线多头排列（MA5>MA10>MA20）：25分
-        - MA20斜率为正（>0%）：15分
-        - 60日涨幅区间扩展：20%-80% ⇒ 20分，80%-120% ⇒ 15分，>120% ⇒ 10分
-        - 题材强度：关联题材今日涨停>5只 ⇒ 10分（否则0分）
-        - 维持量能：1-3倍均值 ⇒ 10分；突破放量3-5倍 ⇒ 5分；爆量>5倍 ⇒ 0分
-        - 20日回撤 < 12%：10分
+        H1 堆量准入：量能台阶已建立
+           前提：量能中枢 >= GATE_LIFT_MIN（近20日均量 > 前60日均量×1.1）
+               —— 没有这一步，「底部放量」和「高位退坡后的反弹」会被误判成堆量
+           且满足其一：（近20日内「当日量≥前20日均量×2」的天数>=3）或（量能中枢抬升>=1.5倍）
+        H2 加速末期：60日涨幅>100% 且 5日涨幅>15% 且 换手相对自身放大>2倍
+           —— 对应「长趋势上行 + 累计涨幅已多 + 突然大跨步 + 实际换手很高」四要素
+        H3 连板投机：近20日最大连板>=3 但量能中枢没抬起来（无堆量的纯炒作）
+        H4 高位回撤：近10日最大回撤<-12%
+
+        返回：
+        - (是否通过, 未通过原因列表)
+        """
+        if df is None or len(df) < self.MIN_BARS:
+            return False, [f'K线不足{self.MIN_BARS}根']
+
+        latest = df.iloc[-1]
+        reasons = []
+
+        surge_days = self._num(latest.get('surge_cnt20'), 0) or 0
+        lift20 = self._num(latest.get('volume_lift20'))
+        lift_txt = 'NA' if lift20 is None else f'{lift20:.2f}'
+        if lift20 is None or lift20 < self.GATE_LIFT_MIN:
+            reasons.append(f'H1量能中枢未抬升(中枢{lift_txt}倍<{self.GATE_LIFT_MIN})')
+        elif not (surge_days >= self.GATE_SURGE_DAYS or lift20 >= self.GATE_VOLUME_LIFT):
+            reasons.append(f'H1未堆量(台阶{surge_days:.0f}天/中枢{lift_txt}倍)')
+
+        g60 = self._num(latest.get('change_pct_60d'))
+        g5 = self._num(latest.get('change_pct_5d'))
+        t_lift = self._num(latest.get('turnover_lift'))
+        if (g60 is not None and g5 is not None and t_lift is not None
+                and g60 > self.GATE_GAIN60 and g5 > self.GATE_GAIN5 and t_lift > self.GATE_TURNOVER_LIFT):
+            reasons.append(f'H2加速末期(涨60{g60:.0f}%/5日{g5:.0f}%/换手放大{t_lift:.1f}倍)')
+
+        streak = self._num(latest.get('max_streak20'), 0) or 0
+        if streak >= self.GATE_MAX_STREAK and (lift20 is None or lift20 < self.GATE_LIFT_WEAK):
+            reasons.append(f'H3连板投机(连板{streak:.0f}/中枢{lift_txt}倍)')
+
+        dd10 = self._num(latest.get('drawdown_10d'))
+        if dd10 is not None and dd10 < self.GATE_DRAWDOWN10:
+            reasons.append(f'H4高位回撤(近10日{dd10:.1f}%)')
+
+        return (len(reasons) == 0), reasons
+
+    def _calculate_trend_score(self, df: pd.DataFrame, stock_id: int = None,
+                               stock_code: str = None, trade_date: str = None) -> Dict:
+        """
+        计算趋势票评分（v4.0 - 100分制，4个维度）
+
+        量能 35分：量能中枢抬升(10) + 量能台阶次数(14) + 量能多头排列(11)
+        趋势 30分：20日走势效率(15) + 均线排列(10) + 乖离(5)
+        位置节奏 20分：距60日高点(10) + 换手放大倍数(10)
+        稳健 15分：近10日回撤(8) + 近10日站上MA20占比(7)
+
+        说明：
+        - MA60 缺失时相关子项不给分（不再用MA20冒充）
+        - 涨幅不设上下限门槛，因此不再按涨幅给分（gain_60d_score 恒为0）
+        - 题材强度(sector_score)照旧计算并存库，但不计入总分（总分口径=4维度100分）
 
         返回结果（与数据库表字段兼容）：
         - total_score: 总分（0-100）
-        - ma_score: MA多头得分
-        - ma20_slope_score: MA20斜率得分
-        - gain_60d_score: 60日涨幅得分
-        - sector_score: 题材强度得分
-        - volume_score: 量能趋势得分
-        - recent_score: MA20斜率得分（兼容旧字段）
-        - drawdown_score: 回撤控制得分
+        - volume_score: 量能得分（0-35）
+        - ma_score: 趋势得分（0-30）
+        - recent_score: 位置节奏得分（0-20）
+        - drawdown_score: 稳健得分（0-15）
+        - sector_score: 题材强度得分（不计入总分）
         - trend_level: 趋势等级
         """
         if df is None or len(df) < 20:
@@ -332,59 +577,114 @@ class TrendStockAnalyzer:
                 'volume_score': 0,
                 'recent_score': 0,
                 'ma60_score': 0,
+                'sector_score': 0,
+                'drawdown_score': 0,
                 'reason': '数据不足'
             }
 
         latest = df.iloc[-1]
-        scores = {}
 
-        # 1. 均线多头排列（25分）
+        # ---------- 量能 35分 ----------
+        lift20 = self._num(latest.get('volume_lift20'))
+        surge_days = self._num(latest.get('surge_cnt20'), 0) or 0
+        volume_score = 0
+        if lift20 is not None:
+            if lift20 >= 2.0:
+                volume_score += 10
+            elif lift20 >= 1.5:
+                volume_score += 8
+            elif lift20 >= 1.2:
+                volume_score += 6
+            elif lift20 >= 1.0:
+                volume_score += 4
+        if surge_days >= 8:
+            volume_score += 14
+        elif surge_days >= 5:
+            volume_score += 11
+        elif surge_days >= 3:
+            volume_score += 8
+        elif surge_days >= 2:
+            volume_score += 4
+        if bool(latest.get('vol_bull', False)):
+            volume_score += 11
+
+        # ---------- 趋势 30分 ----------
+        ma5 = self._num(latest.get('ma5'))
+        ma10 = self._num(latest.get('ma10'))
+        ma20 = self._num(latest.get('ma20'))
+        ma60 = self._num(latest.get('ma60'))
+        efficiency = self._num(latest.get('efficiency20'), 0) or 0
         ma_score = 0
-        if latest['ma5'] > latest['ma10'] > latest['ma20']:
-            ma_score = 25
-        elif latest['ma5'] > latest['ma10']:
-            ma_score = 15
-        scores['ma_score'] = ma_score
+        if efficiency >= 0.6:
+            ma_score += 15
+        elif efficiency >= 0.4:
+            ma_score += 12
+        elif efficiency >= 0.3:
+            ma_score += 9
+        elif efficiency >= 0.2:
+            ma_score += 6
+        if ma5 is not None and ma10 is not None and ma20 is not None and ma5 > ma10 > ma20:
+            ma_score += 10 if (ma60 is not None and ma20 > ma60) else 6
+        if ma5 is not None and ma60 is not None and ma60 > 0:
+            spread = (ma5 - ma60) / ma60 * 100
+            if 5 <= spread <= 35:
+                ma_score += 5
+            elif spread < 5:
+                ma_score += 3
+            elif spread <= 50:
+                ma_score += 2
 
-        # 2. MA20斜率为正（15分）
-        ma20_slope_score = 0
-        if latest['ma20_slope'] > 0:
-            if latest['ma20_slope'] > 2:
-                ma20_slope_score = 15
-            elif latest['ma20_slope'] > 1:
-                ma20_slope_score = 12
+        # ---------- 位置节奏 20分 ----------
+        to_high = self._num(latest.get('to_high60'))
+        turnover_lift = self._num(latest.get('turnover_lift'))
+        recent_score = 0
+        if to_high is not None:
+            if to_high >= -3:
+                recent_score += 10
+            elif to_high >= -10:
+                recent_score += 7
             else:
-                ma20_slope_score = 9
-        scores['recent_score'] = ma20_slope_score
+                recent_score += 4
+        if turnover_lift is not None:
+            if 2.0 <= turnover_lift <= 5.0:
+                recent_score += 10
+            elif 1.5 <= turnover_lift < 2.0 or turnover_lift > 5.0:
+                recent_score += 6
+            else:
+                recent_score += 2
 
-        # 3. 60日涨幅（20分，根据专家建议扩展区间）
-        gain_60d = latest.get('change_pct_60d', 0)
-        gain_60d_score = 0
-        if 20 <= gain_60d <= 80:
-            gain_60d_score = 20
-        elif 80 < gain_60d <= 120:
-            gain_60d_score = 15
-        elif gain_60d > 120:
-            gain_60d_score = 10
-        scores['gain_60d_score'] = gain_60d_score
+        # ---------- 稳健 15分 ----------
+        drawdown_10d = self._num(latest.get('drawdown_10d'))
+        hold_ratio = self._num(latest.get('hold_ma20_10d'), 0) or 0
+        drawdown_score = 0
+        if drawdown_10d is not None:
+            if drawdown_10d > -5:
+                drawdown_score += 8
+            elif drawdown_10d > -10:
+                drawdown_score += 6
+            elif drawdown_10d > -15:
+                drawdown_score += 4
+        if hold_ratio >= 0.8:
+            drawdown_score += 7
+        elif hold_ratio >= 0.6:
+            drawdown_score += 5
+        elif hold_ratio >= 0.4:
+            drawdown_score += 3
 
-        # 4. 题材强度（10分，关联题材今日涨停>5只）
+        # ---------- 题材强度（不计入总分，仅存库展示） ----------
         sector_score = 0
         if stock_id:
             try:
-                import sqlite3
-                from src.utils import get_latest_trading_date_from_db
-
-                conn = sqlite3.connect("data/fupan.db")
+                conn = self._get_db_connection()
                 cursor = conn.cursor()
 
-                # 获取最新交易日
-                latest_date = get_latest_trading_date_from_db()
-                if not latest_date:
-                    latest_date = df.iloc[-1]['date'] if 'date' in df.columns else None
+                # 用目标日期（而不是最新交易日），否则回看历史日期时题材分会串到今天
+                query_date = trade_date
+                if not query_date and 'date' in df.columns:
+                    query_date = df.iloc[-1]['date']
 
-                if latest_date:
-                    # 查询该股票关联的题材中，今日涨停超过5只的题材数
+                if query_date:
+                    # 查询该股票关联的题材中，当日涨停的题材数
                     cursor.execute('''
                         SELECT COUNT(DISTINCT ta.topic_id)
                         FROM topic_stock_relations tsr
@@ -394,45 +694,18 @@ class TrendStockAnalyzer:
                         WHERE tsr.stock_id = ?
                           AND fl.limit_date = ?
                           AND ta.activation_date = ?
-                    ''', (stock_id, latest_date, latest_date))
+                    ''', (stock_id, query_date, query_date))
 
                     strong_topic_count = cursor.fetchone()[0]
                     if strong_topic_count > 0:
                         sector_score = 10
 
                 conn.close()
-            except Exception as e:
+            except Exception:
                 pass  # 查询失败不影响其他评分
-        scores['sector_score'] = sector_score
 
-        # 5. 量能趋势（10分，根据专家建议调整为三档）
-        volume_score = 0
-        if len(df) >= 3:
-            recent_vols = df['volume'].tail(3).values
-            avg_vol = df['volume'].tail(10).mean()
-
-            # 判断量能类型
-            max_vol_ratio = max(v / avg_vol for v in recent_vols)
-
-            if max_vol_ratio > 5.0:
-                volume_score = 0  # 爆量>5倍 ⇒ 0分
-            elif max_vol_ratio > 3.0:
-                volume_score = 5   # 突破放量3-5倍 ⇒ 5分
-            elif max_vol_ratio >= 1.0:
-                volume_score = 10  # 维持量能1-3倍 ⇒ 10分
-        scores['volume_score'] = volume_score
-
-        # 6. 20日回撤 < 12%（10分）
-        drawdown = latest.get('drawdown_20d', 0)
-        drawdown_score = 0
-        if drawdown >= -8:
-            drawdown_score = 10
-        elif drawdown >= -12:
-            drawdown_score = 6
-        scores['drawdown_score'] = drawdown_score
-
-        # 总分
-        total_score = sum(scores.values())
+        # 总分（4个维度，满分100）
+        total_score = volume_score + ma_score + recent_score + drawdown_score
 
         # 趋势等级判断
         trend_level = 'E'
@@ -448,15 +721,14 @@ class TrendStockAnalyzer:
         return {
             'total_score': total_score,
             'ma_score': ma_score,
-            'gain_60d_score': gain_60d_score,
+            'gain_60d_score': 0,
             'volume_score': volume_score,
-            'recent_score': ma20_slope_score,
+            'recent_score': recent_score,
             'ma60_score': 0,
             'trend_level': trend_level,
             'trend_type': trend_level,
             'sector_score': sector_score,
             'drawdown_score': drawdown_score,
-            'ma20_slope_score': ma20_slope_score,
             'reason': '正常'
         }
     
@@ -471,13 +743,13 @@ class TrendStockAnalyzer:
         - Dict: 分析结果，失败返回None
         """
         try:
-            # 获取K线数据
-            df = self.fetch_stock_kline(stock_code, days=90)
+            # 获取K线数据（启用本地缓存增量拉取）
+            df = self.fetch_stock_kline(stock_code, days=90, use_cache=True)
             if df is None or len(df) < 20:
                 return None
 
             # 计算技术指标
-            df = self._calculate_indicators(df)
+            df = self._calculate_indicators(df, stock_code)
 
             # 查询stock_id
             stock_id = None
@@ -493,11 +765,14 @@ class TrendStockAnalyzer:
                 pass
 
             # 计算评分
-            score_result = self._calculate_trend_score(df, stock_id)
-            
+            score_result = self._calculate_trend_score(df, stock_id, stock_code)
+
+            # 硬门槛检查
+            gate_passed, gate_reasons = self._check_trend_gates(df)
+
             # 获取最新数据
             latest = df.iloc[-1]
-            
+
             return {
                 'stock_code': stock_code,
                 'date': latest['date'],
@@ -510,6 +785,8 @@ class TrendStockAnalyzer:
                 'ma60': latest.get('ma60', 0),
                 'change_pct_60d': latest['change_pct_60d'],
                 'drawdown_20d': latest['drawdown_20d'],
+                'gate_passed': gate_passed,
+                'gate_reasons': gate_reasons,
                 **score_result
             }
             
@@ -517,6 +794,40 @@ class TrendStockAnalyzer:
             logger.error(f"分析股票 {stock_code} 失败: {e}", exc_info=True)
             return None
     
+    @staticmethod
+    def _load_filter_config() -> Dict:
+        """
+        读取初选规则配置（config/trend_filter_rules.json）
+
+        与 main.py 的 API 路径保持同一份配置，避免两条链路初选口径不一致
+        （旧代码在这里用硬编码默认值：成交额≥300万、量比无上限、连板必选）
+        """
+        default_config = {
+            'price': {'enabled': True, 'min_enabled': True, 'max_enabled': False, 'min': 10.0, 'max': None},
+            'change_percent': {'enabled': True, 'min_enabled': True, 'max_enabled': False, 'min': 5.0, 'max': None},
+            'amount': {'enabled': True, 'min_enabled': True, 'max_enabled': False, 'min': 300.0, 'max': None},
+            'turnover': {'enabled': True, 'min_enabled': True, 'max_enabled': False, 'min': 2.0, 'max': None},
+            'volume_ratio': {'enabled': True, 'min_enabled': True, 'max_enabled': False, 'min': 1.0, 'max': None},
+            'continuous_limit': {'enabled': True, 'mode': 'require', 'min_days': 2},
+            'max_count': 20
+        }
+
+        config_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            'config', 'trend_filter_rules.json'
+        )
+        try:
+            if os.path.exists(config_path):
+                import json
+                with open(config_path, 'r', encoding='utf-8') as f:
+                    loaded = json.load(f)
+                if loaded:
+                    return loaded
+        except Exception as e:
+            logger.warning(f"读取初选规则配置失败，使用默认值: {str(e)[:100]}")
+
+        return default_config
+
     async def get_trend_stocks_by_date(self, trade_date: str, config: Dict = None) -> List[Dict]:
         """
         获取指定日期的趋势标的列表（异步版本）
@@ -541,15 +852,7 @@ class TrendStockAnalyzer:
                 return field_config.get(key, default)
 
             if config is None:
-                config = {
-                    'price': {'enabled': True, 'min_enabled': True, 'max_enabled': False, 'min': 10.0, 'max': None},
-                    'change_percent': {'enabled': True, 'min_enabled': True, 'max_enabled': False, 'min': 5.0, 'max': None},
-                    'amount': {'enabled': True, 'min_enabled': True, 'max_enabled': False, 'min': 300.0, 'max': None},
-                    'turnover': {'enabled': True, 'min_enabled': True, 'max_enabled': False, 'min': 2.0, 'max': None},
-                    'volume_ratio': {'enabled': True, 'min_enabled': True, 'max_enabled': False, 'min': 1.0, 'max': None},
-                    'continuous_limit': {'enabled': True, 'mode': 'require', 'min_days': 2},
-                    'max_count': 20
-                }
+                config = self._load_filter_config()
 
             # 提取配置
             price_config = config.get('price', {})
@@ -735,8 +1038,8 @@ class TrendStockAnalyzer:
                     if i > 0:  # 第一只股票不需要额外延迟
                         await asyncio.sleep(2.0)  # 额外等待2秒
 
-                    # 使用异步方式获取K线数据，避免阻塞事件循环
-                    df = await self._run_in_thread(self.fetch_stock_kline, stock_code, 90)
+                    # 使用异步方式获取K线数据，避免阻塞事件循环（启用本地缓存增量拉取）
+                    df = await self._run_in_thread(self.fetch_stock_kline, stock_code, 90, True)
 
                     if df is None or len(df) < 20:
                         logger.warning(f"股票 {stock_code} 获取K线失败或数据不足")
@@ -747,17 +1050,28 @@ class TrendStockAnalyzer:
                     api_fetch_success_count += 1
                     consecutive_fail_count = 0  # 成功后重置计数器
 
-                    # 计算技术指标（同步，但很快）
-                    df = self._calculate_indicators(df)
+                    # 计算技术指标（同步，但很快）——先在全量上算，便于缓存落库
+                    df = self._calculate_indicators(df, stock_code)
+
+                    # 只保留目标日期及之前的数据（否则算历史日期时用的是今天的数据）
+                    df_full = df
+                    if trade_date:
+                        df = df[df['date'] <= trade_date].reset_index(drop=True)
+                        if len(df) < self.MIN_BARS:
+                            logger.warning(f"股票 {stock_code} 截至 {trade_date} 的K线不足{self.MIN_BARS}根，跳过")
+                            continue
 
                     # 计算评分（同步，但很快）
-                    score_result = self._calculate_trend_score(df, stock_id)
+                    score_result = self._calculate_trend_score(df, stock_id, stock_code, trade_date)
 
-                    # 保存K线数据到数据库（同步I/O）
-                    self.save_stock_daily_data(stock_code, df)
+                    # 硬门槛检查（4条全部通过才算趋势票）
+                    gate_passed, gate_reasons = self._check_trend_gates(df)
 
-                    # 评分≥50分才入选趋势标列表
-                    if score_result['total_score'] >= 50:
+                    # 保存K线数据到数据库（同步I/O，存完整历史供下次增量拉取）
+                    self.save_stock_daily_data(stock_code, df_full)
+
+                    # 门槛通过且评分≥50分才入选趋势标列表
+                    if gate_passed and score_result['total_score'] >= self.SCORE_THRESHOLD:
                         latest = df.iloc[-1]
 
                         # 安全转换numpy类型为Python原生类型
@@ -793,8 +1107,10 @@ class TrendStockAnalyzer:
                             'sector': stock_info['sector']
                         })
                         logger.info(f"股票 {stock_code} 分析成功: 总分{score_result['total_score']}")
+                    elif not gate_passed:
+                        logger.info(f"股票 {stock_code} 未通过门槛: {' / '.join(gate_reasons)}")
                     else:
-                        logger.info(f"股票 {stock_code} 分析完成: 总分{score_result['total_score']}（<50分，未入选）")
+                        logger.info(f"股票 {stock_code} 分析完成: 总分{score_result['total_score']}（<{self.SCORE_THRESHOLD}分，未入选）")
 
                 except Exception as e:
                     logger.warning(f"股票 {stock_code} 分析失败: {str(e)[:100]}")

@@ -70,7 +70,7 @@ python -c "from data.database import init_database; init_database()"
 - 盘中用 tmp 表（刷新前清空, 全量替换）; 盘后用正式表, 清 tmp, 仅无数据时自动建
 - **Dual-table queries**: 数据可能在正式或 tmp 表 → 先查正式表, 无则查 tmp 兜底
 - **Dual-table writes**: 盘中写正式 + tmp 双份
-- 参数化查询 `cursor.execute('... WHERE id = ?', (id,))`; 用上下文管理器关闭连接
+- [2026-11-28] 参数化查询 `cursor.execute('... WHERE id = ?', (id,))`; 用上下文管理器关闭连接
 - schema 改动后跑 `python -c "from data.database import init_database; init_database()"`
 
 ### Trading Session Logic
@@ -96,7 +96,7 @@ python -c "from data.database import init_database; init_database()"
 
 ### CSS Development (from .rules/frontend-development.md)
 - **CRITICAL**: 不定义重复 CSS class — 加样式前先搜
-- 所有 style 块 `{ ... }` 配对完整; class 名带前缀（`.topic-card-`, `.help-modal-`）
+- [2026-11-28] 所有 style 块 `{ ... }` 配对完整; class 名带前缀（`.topic-card-`, `.help-modal-`）
 - 提交前查 CSS 语法
 
 ### File Cleanup Safety
@@ -132,3 +132,5 @@ FastAPI, SQLite, AkShare, Jinja2, Chart.js, async/await, pandas, numpy, aiohttp
 - [2026-11-15] 同一张图里重复两遍的绘制代码（初始绘制 + drawContent）必须同步改，否则出现样式闪烁不一致
 - [2026-11-15] 用户说「不展示/只显示X」时只改展示层，别动计算逻辑，也别顺手改配色
 - [2026-11-27] 改代码前先说明根因和改法，问清范围（配色/文字/算法是三件事）再动手
+- [2026-11-28] 使用时机：修改前端文件前。用户自己改过 templates/dashboard.html，编辑时只动需要的行，不得整体覆盖或回退其改动。
+- [2026-11-28] 使用时机：git 提交信息含中文时。PowerShell 5.x 下 git commit -m 中文会报 fatal，必须用 git commit -F 文件 提交。

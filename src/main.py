@@ -5002,7 +5002,7 @@ async def get_stock_kline(code: str, days: int = 90):
             }
         
         # 计算指标
-        df = analyzer._calculate_indicators(df)
+        df = analyzer._calculate_indicators(df, code)
         
         # 转换为JSON（处理NaN值）
         klines = []
