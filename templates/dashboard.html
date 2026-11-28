@@ -300,7 +300,12 @@
             display: grid;
             grid-template-columns: 2fr 1fr;
             gap: 8px;
-            align-items: start;
+            align-items: stretch;
+            /* 左右栏各自独立滚动：锁定一屏高，页面本身不再整体滚动 */
+            height: calc(100vh - 96px);
+            min-height: 420px;
+            /* 防止子项溢出撑高页面 */
+            overflow: hidden;
         }
 
         /* Grid 子项默认 min-width:auto，会被超宽内容（题材卡片）撑开，挤扁右栏 → 锁定左右比例 */
@@ -308,9 +313,28 @@
             min-width: 0;
         }
 
+        .left-panel,
         .right-panel {
-            position: sticky;
-            top: 8px;
+            /* 各自独立滚动，互不影响 */
+            overflow-y: auto;
+            overscroll-behavior: contain;
+            /* 隐藏滚动条但保留滚动能力 */
+            scrollbar-width: none;
+            -ms-overflow-style: none;
+            /* 被 grid 行约束住，否则会溢出容器、overflow 失效 */
+            height: 100%;
+            min-height: 0;
+        }
+
+        .left-panel::-webkit-scrollbar,
+        .right-panel::-webkit-scrollbar {
+            display: none;
+            width: 0;
+            height: 0;
+        }
+
+        .left-panel {
+            padding-right: 4px;
         }
 
         .card {
@@ -1750,9 +1774,9 @@
 
         .rotation-body {
             overflow-x: auto;
-            overflow-y: auto;
-            max-height: 65vh;
-            max-height: 750px;
+            overflow-y: visible;
+            /* 外层 .left-panel 已负责纵向滚动，这里不再限高，避免嵌套双滚动条 */
+            max-height: none;
             width: 100%;
         }
 
