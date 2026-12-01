@@ -1774,9 +1774,11 @@
 
         .rotation-body {
             overflow-x: auto;
-            overflow-y: visible;
-            /* 外层 .left-panel 已负责纵向滚动，这里不再限高，避免嵌套双滚动条 */
-            max-height: none;
+            overflow-y: auto;
+            /* 题材卡片区独立滚动：上方的状态筛选/轮动图固定不动，只有下面的题材卡片滚动 */
+            /* 高度 = 60vh + 1 行题材卡片（实测行高 114px），比原来多显示一行（4.5 行 → 5.5 行） */
+            max-height: calc(60vh + 114px);
+            min-height: 320px;
             width: 100%;
         }
 
@@ -8772,10 +8774,9 @@ async function refreshTodayFirstLimits(enableSort = false) {
             'default': '#1a1a1a'
         };
 
-        // 从题材卡片打开图表（滚动到顶部）
+        // 从题材卡片打开图表（滚动到图表区域）
         async function openTopicChartFromCard(topicName, event) {
             if (event) event.stopPropagation();
-            window.scrollTo({ top: 0, behavior: 'smooth' });
 
             const chartSection = document.getElementById('topicChartSection');
             const canvas = document.getElementById('topicChartCanvas');
@@ -8787,6 +8788,11 @@ async function refreshTodayFirstLimits(enableSort = false) {
 
             try {
                 chartSection.style.display = 'block';
+
+                // 页面本身已锁死不滚动（滚动容器是 .left-panel），用 scrollIntoView 把图表带进可视区
+                requestAnimationFrame(() => {
+                    chartSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                });
 
                 // 更新图表中的题材名称显示
                 const chartNameElement = document.getElementById('topicChartName');
